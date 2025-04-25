@@ -469,6 +469,68 @@ void changed_bytes(linenr_T lnum, colnr_T col)
 /// Like changed_bytes() but also adjust extmark for "new" bytes.
 void inserted_bytes(linenr_T lnum, colnr_T start_col, int old_col, int new_col)
 {
+  // START modded:
+  // This fixes a problem with `commentary.vim`. It adds `// ...` or `/* ... */`
+  // by replacing the whole line. It is not reliable to only look at
+  // start_col+old_col and start_col+new_col.
+  //
+  // Note that this does not handle replacing. Only adding or removing.
+
+  // Linux only..
+  // LOG_CALLSTACK();
+
+  pos_T old_pos = curwin->w_old_cursor;
+  if (old_pos.lnum == lnum && old_pos.col >= start_col) {
+    u_header_T *b_u_newhead = curbuf->b_u_newhead;
+
+    if (b_u_newhead != NULL) {
+      u_entry_T *uh_entry = b_u_newhead->uh_entry;
+
+      if (uh_entry != NULL && uh_entry->ue_size > 0) {
+        char *prev_line = uh_entry->ue_array[0];
+        char *cur_line = ml_get_buf(curbuf, lnum);
+        size_t prev_len = strlen(prev_line);
+        size_t cur_len = (size_t)ml_get_buf_len(curbuf, lnum);
+
+        if (prev_len != cur_len) {
+          colnr_T prev_off = 0;
+          colnr_T cur_off = 0;
+          colnr_T count = 0;
+          colnr_T i = 0;
+
+          while (prev_off+i <= old_pos.col) {
+            char prev_char = prev_line[prev_off+i];
+            if (prev_char == '\0')
+              break;
+
+            char cur_char = cur_line[cur_off+i];
+            if (cur_char == '\0')
+              break;
+
+            if (prev_char == cur_char) {
+              ++i;
+              continue;
+            }
+
+            if (prev_len > cur_len) {
+              ++prev_off;
+              --count;
+            } else {
+              ++cur_off;
+              ++count;
+            }
+
+            // WLOG("TEMP: compare %d %d %d %d", i, count, prev_len, cur_len);
+          }
+
+          curwin->w_old_cursor.col += count;
+        }
+      }
+    }
+  }
+
+  // END modded
+
   if (curbuf_splice_pending == 0) {
     extmark_splice_cols(curbuf, (int)lnum - 1, start_col, old_col, new_col, kExtmarkUndo);
   }
@@ -1950,6 +2012,43 @@ void truncate_line(int fixpos)
   if (fixpos && curwin->w_cursor.col > 0) {
     curwin->w_cursor.col--;
   }
+}
+
+void del_lines_2(pos_T uh_cursor, linenr_T first, linenr_T nlines, bool undo)
+{
+  int n;
+  // linenr_T first = curwin->w_cursor.lnum;
+
+  if (nlines <= 0) {
+    return;
+  }
+
+  // save the deleted lines for undo
+  if (undo && u_savedel_internal(uh_cursor, curwin->w_cursor.lnum, nlines) == FAIL) {
+    return;
+  }
+
+  for (n = 0; n < nlines;) {
+    if (curbuf->b_ml.ml_flags & ML_EMPTY) {  // nothing to delete
+      break;
+    }
+
+    ml_delete(first, true);
+    n++;
+
+    // If we delete the last line in the file, stop
+    if (first > curbuf->b_ml.ml_line_count) {
+      break;
+    }
+  }
+
+  // Correct the cursor position before calling deleted_lines_mark(), it may
+  // trigger a callback to display the cursor.
+  curwin->w_cursor.col = 0;
+  check_cursor_lnum(curwin);
+
+  // adjust marks, mark the buffer as changed and prepare for displaying
+  deleted_lines_mark(first, n);
 }
 
 /// Delete "nlines" lines at the cursor.

@@ -1,3 +1,9 @@
+
+# modded:
+.git
+.github
+build/
+
 # Tools
 /.direnv/
 /venv/

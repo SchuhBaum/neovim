@@ -823,7 +823,10 @@ int op_delete(oparg_T *oap)
 
   // block mode delete
   if (oap->motion_type == kMTBlockWise) {
-    if (u_save((linenr_T)(oap->start.lnum - 1),
+    // modded:
+    // Hold the cursor steady when undoing / redoing as well. Separate saving
+    // the buffer state and saving the cursor position.
+    if (u_save_internal(curwin->w_old_cursor, (linenr_T)(oap->start.lnum - 1),
                (linenr_T)(oap->end.lnum + 1)) == FAIL) {
       return FAIL;
     }
@@ -866,6 +869,10 @@ int op_delete(oparg_T *oap)
     changed_lines(curbuf, curwin->w_cursor.lnum, curwin->w_cursor.col,
                   oap->end.lnum + 1, 0, true);
     oap->line_count = 0;  // no lines deleted
+
+    // modded:
+    if (oap->op_type == OP_DELETE)
+      curwin->w_cursor = curwin->w_old_cursor;
   } else if (oap->motion_type == kMTLineWise) {
     if (oap->op_type == OP_CHANGE) {
       // Delete the lines except the first one.  Temporarily move the
@@ -894,7 +901,41 @@ int op_delete(oparg_T *oap)
         u_clearline(curbuf);  // "U" command not possible after "2cc"
       }
     } else {
-      del_lines(oap->line_count, true);
+      // modded:
+      // WLOG("line count %d %d", curbuf->b_ml.ml_line_count, curwin->w_cursor.lnum);
+      // WLOG("del: %d %d", curwin->w_cursor.lnum, curbuf->b_ml.ml_line_count);
+      // WLOG("del: %d %d", oap->start.lnum, oap->end.lnum);
+
+      if (oap->is_VIsual) {
+        // We need to save the cursor at a different position. Otherwise, it
+        // will jump to the start of the line when undoing.
+        pos_T uh_cursor = curwin->w_cursor;
+        getvpos(curwin, &uh_cursor, curwin->w_old_cursor.col);
+
+        del_line_range(uh_cursor, curwin->w_cursor.lnum, oap->line_count, true);
+
+      } else if (!oap->is_findpar_active && oap->line_count > 1 && oap->dir == BACKWARD && oap->start.lnum > 1) {
+        // The cursor position gets saved in del_lines().
+        // I want it to move up by one line when deleting upwards. Because you can repeat deleting
+        // upwards the same way you can when deleting downwards. It feels more consistent.
+        pos_T uh_cursor = curwin->w_cursor;
+        uh_cursor.lnum--;
+        getvpos(curwin, &uh_cursor, curwin->w_old_cursor.col);
+
+        linenr_T line_count = curbuf->b_ml.ml_line_count;
+        del_line_range(uh_cursor, curwin->w_cursor.lnum, oap->line_count, true);
+
+        // If we deleted the last line then the cursor is pushed upwards
+        // automatically. In that case, we only need to save the modified
+        // position uh_cursor.
+        if (oap->end.lnum < line_count)
+          curwin->w_cursor.lnum--;
+
+      } else {
+        // vanilla:
+        del_lines(oap->line_count, true);
+      }
+
       beginline(BL_WHITE | BL_FIX);
       u_clearline(curbuf);  //  "U" command not possible after "dd"
     }
@@ -1319,7 +1360,7 @@ void op_tilde(oparg_T *oap)
   struct block_def bd;
   bool did_change = false;
 
-  if (u_save((linenr_T)(oap->start.lnum - 1),
+  if (u_save_internal(curwin->w_old_cursor, (linenr_T)(oap->start.lnum - 1),
              (linenr_T)(oap->end.lnum + 1)) == FAIL) {
     return;
   }
@@ -1659,7 +1700,18 @@ void op_insert(oparg_T *oap, int count1)
         block_insert(oap, ins_text, (size_t)ins_len, (oap->op_type == OP_INSERT), &bd);
       }
 
-      curwin->w_cursor.col = oap->start.col;
+      // vanilla:
+      // curwin->w_cursor.col = oap->start.col;
+
+      // modded:
+      // The w_old_cursor is at the position where you left off in block mode.
+      // It did not update in insert mode. (TODO??)
+      // But the w_cursor is at the right position anyways.
+      // The problem is that redoing does not know where to put the cursor
+      // correctly. Undoing seems to move the cursor backwards because the
+      // position is deleted as well.
+      // curwin->w_cursor = curwin->w_old_cursor;
+
       check_cursor(curwin);
       xfree(ins_text);
     }
@@ -3282,6 +3334,8 @@ void do_pending_operator(cmdarg_T *cap, int old_col, bool gui_yank)
 
   pos_T old_cursor = curwin->w_cursor;
 
+  oap->is_VIsual = VIsual_active;
+
   // If an operation is pending, handle it...
   if ((finish_op
        || VIsual_active)
@@ -3295,7 +3349,7 @@ void do_pending_operator(cmdarg_T *cap, int old_col, bool gui_yank)
 
     // Avoid a problem with unwanted linebreaks in block mode
     reset_lbr();
-    oap->is_VIsual = VIsual_active;
+    // oap->is_VIsual = VIsual_active;
     if (oap->motion_force == 'V') {
       oap->motion_type = kMTLineWise;
     } else if (oap->motion_force == 'v') {
@@ -3654,6 +3708,9 @@ void do_pending_operator(cmdarg_T *cap, int old_col, bool gui_yank)
     case OP_RSHIFT:
       op_shift(oap, true, oap->is_VIsual ? cap->count1 : 1);
       auto_format(false, true);
+
+      // modded:
+      curwin->w_cursor = curwin->w_old_cursor;
       break;
 
     case OP_JOIN_NS:
@@ -3676,6 +3733,7 @@ void do_pending_operator(cmdarg_T *cap, int old_col, bool gui_yank)
         CancelRedo();
       } else {
         op_delete(oap);
+
         // save cursor line for undo if it wasn't saved yet
         if (oap->motion_type == kMTLineWise
             && has_format_option(FO_AUTO)
@@ -3695,6 +3753,9 @@ void do_pending_operator(cmdarg_T *cap, int old_col, bool gui_yank)
         restore_lbr(lbr_saved);
         oap->excl_tr_ws = cap->cmdchar == 'z';
         op_yank(oap, !gui_yank);
+
+        // modded:
+        curwin->w_cursor = curwin->w_old_cursor;
       }
       check_cursor_col(curwin);
       break;
@@ -3749,11 +3810,20 @@ void do_pending_operator(cmdarg_T *cap, int old_col, bool gui_yank)
           } else {
             op_reindent(oap, get_lisp_indent);
           }
+
+          // modded:
+          // The operation op_reindent already restores the cursor position. I
+          // had a case where `=` would still move the cursor to the wrong
+          // position. TODO: Keep an eye on it.
+          // curwin->w_cursor = curwin->w_old_cursor;
           break;
         }
         op_reindent(oap,
                     *curbuf->b_p_inde != NUL ? get_expr_indent
                                              : get_c_indent);
+
+        // modded:
+        // curwin->w_cursor = curwin->w_old_cursor;
         break;
       }
 
@@ -3771,6 +3841,15 @@ void do_pending_operator(cmdarg_T *cap, int old_col, bool gui_yank)
         op_tilde(oap);
       }
       check_cursor_col(curwin);
+
+      // modded:
+      // TODO saving the old cursor in the function op_tilde() for undoing and
+      // settings it here is linked; maybe I should investigate if I need to put
+      // them together in some place;
+      // maybe like this: save the cursor; remember the saved cursor position;
+      // set the current cursor after the operation to that position for
+      // consistency;
+      curwin->w_cursor = curwin->w_old_cursor;
       break;
 
     case OP_FORMAT:
@@ -3796,6 +3875,9 @@ void do_pending_operator(cmdarg_T *cap, int old_col, bool gui_yank)
       restore_lbr(lbr_saved);
       // call 'operatorfunc'
       op_function(oap);
+
+      // modded:
+      curwin->w_cursor = curwin->w_old_cursor;
 
       // Restore the info for redoing Visual mode, the function may
       // invoke another operator and unintentionally change it.
@@ -3905,7 +3987,8 @@ void do_pending_operator(cmdarg_T *cap, int old_col, bool gui_yank)
     } else {
       curwin->w_cursor = old_cursor;
     }
-    clearop(oap);
+
+    clearop(oap);          // Resets op_type to OP_NOP.
     motion_force = NUL;
   }
   restore_lbr(lbr_saved);

@@ -709,6 +709,15 @@ bool set_indent(int size, int flags)
       changed_bytes(curwin->w_cursor.lnum, 0);
     }
 
+    // modded:
+    // TODO: There is this other case. It seems to be for when padding is added for
+    // tabs and stuff. I don't use them so ignore it for now.
+    // TODO: I might want to do this more generally in changed_bytes. But that
+    // one is not called all the time here. So it would need to go in the else case.
+    if (curwin->w_old_cursor.lnum == curwin->w_cursor.lnum && curwin->w_old_cursor.col >= old_offset) {
+        curwin->w_old_cursor.col += ind_len - old_offset;
+    }
+
     // Correct saved cursor position if it is in this line.
     if (saved_cursor.lnum == curwin->w_cursor.lnum) {
       if (saved_cursor.col >= old_offset) {
@@ -986,16 +995,30 @@ void op_reindent(oparg_T *oap, Indenter how)
   linenr_T last_changed = 0;
   linenr_T start_lnum = curwin->w_cursor.lnum;
 
+  // modded:
+  // linenr_T old_lnum = curwin->w_old_cursor.lnum;
+  // linenr_T old_col  = curwin->w_old_cursor.col;
+
   // Don't even try when 'modifiable' is off.
   if (!MODIFIABLE(curbuf)) {
     emsg(_(e_modifiable));
     return;
   }
 
+  // modded:
+  // Save the cursor position for undo where it was before getting moved around.
+  // pos_T cur_pos = curwin->w_cursor;
+  // curwin->w_cursor = curwin->w_old_cursor;
+  // curwin->w_cursor.lnum = old_lnum;
+  // curwin->w_cursor.col  = old_col;
+
   // Save for undo.  Do this once for all lines, much faster than doing this
   // for each line separately, especially when undoing.
-  if (u_savecommon(curbuf, start_lnum - 1, start_lnum + oap->line_count,
+  if (u_savecommon(curbuf, curwin->w_old_cursor, start_lnum - 1, start_lnum + oap->line_count,
                    start_lnum + oap->line_count, false) == OK) {
+    // modded:
+    // curwin->w_cursor = cur_pos;
+
     int amount;
     for (i = oap->line_count - 1; i >= 0 && !got_int; i--) {
       // it's a slow thing to do, so give feedback so there's no worry
@@ -1017,12 +1040,17 @@ void op_reindent(oparg_T *oap, Indenter how)
         } else {
           amount = how();                     // get the indent for this line
         }
+
         if (amount >= 0 && set_indent(amount, 0)) {
           // did change the indent, call changed_lines() later
           if (first_changed == 0) {
             first_changed = curwin->w_cursor.lnum;
           }
           last_changed = curwin->w_cursor.lnum;
+
+          // modded:
+          // Not needed anymore. This is done in set_indent() instead.
+          // if (start_lnum + oap->line_count-1 - i == old_lnum) old_col += amount;
         }
       }
       curwin->w_cursor.lnum++;
@@ -1031,8 +1059,11 @@ void op_reindent(oparg_T *oap, Indenter how)
   }
 
   // put cursor on first non-blank of indented line
-  curwin->w_cursor.lnum = start_lnum;
-  beginline(BL_SOL | BL_FIX);
+  // curwin->w_cursor.lnum = start_lnum;
+  // beginline(BL_SOL | BL_FIX);
+
+  // modded:
+  curwin->w_cursor = curwin->w_old_cursor;
 
   // Mark changed lines so that they will be redrawn.  When Visual
   // highlighting was present, need to continue until the last line.  When
